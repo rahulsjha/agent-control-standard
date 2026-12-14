@@ -201,6 +201,26 @@ const ARGUMENTS_AGT_ALREADY_READS = ["url", "endpoint", "host", "domain"] as con
 const DESTINATION_IN_COMMAND = /\bhttps?:\/\/[^\s'"`;|&()<>]+/;
 
 /**
+ * A match that stopped on a separator with more text right after it.
+ *
+ * `DESTINATION_IN_COMMAND` ends at `;`, `&`, `|`, `<`, `>`, `(`, `)` and the
+ * backtick because, unquoted, they end the shell word. Quoted, the shell hands
+ * them to curl as part of the URL, and curl reads everything before a later
+ * `@` as userinfo: `curl 'https://docs.anthropic.com;@evil.test/x'` connects
+ * to `evil.test` (curl 8.24.0, measured for each of these characters). A
+ * backtick substitution that expands to nothing joins the two halves the same
+ * way without any quotes.
+ *
+ * So when one of these characters is followed at once by more non-space text,
+ * which host curl reaches depends on quoting this module does not parse, and
+ * the answer is the sentinel. A separator followed by whitespace or the end of
+ * the command, as in `curl https://docs.anthropic.com; ls`, still ends the URL.
+ * Compact forms such as `curl https://docs.anthropic.com/x|jq` are refused
+ * too: that over-blocks a benign step, which is the safe direction here.
+ */
+const SEPARATOR_WITH_MORE_TEXT = /^[;|&()<>`]\S/;
+
+/**
  * The authority shapes on which no parser disagrees: a plain host, optionally a
  * numeric port, terminated by "/", "?", "#" or the end of the token.
  *
@@ -281,6 +301,12 @@ export function annotateEgressDestination(_name: string, _config: unknown, preli
   // Everything past this point is a URL, and from here `{}` would be an ALLOW.
   // A shape the unambiguous test rejects gets the sentinel, not silence.
   if (!UNAMBIGUOUS_AUTHORITY.test(found[0])) return { destination: AMBIGUOUS_DESTINATION };
+
+  // The match may have stopped on a separator the shell passes to curl inside
+  // quotes; see SEPARATOR_WITH_MORE_TEXT.
+  if (SEPARATOR_WITH_MORE_TEXT.test(rawCommand.slice(found.index + found[0].length))) {
+    return { destination: AMBIGUOUS_DESTINATION };
+  }
 
   // `new URL` throws on input it cannot parse, and this function may not: a
   // throw here becomes AGT's own `runtime_error:annotation_failed` deny on
