@@ -181,17 +181,99 @@ export class GuardianTimeoutError extends Error {
  * with the posture, as does every 5xx: those say "not now", which a timeout
  * or an outage also says (#32).
  *
- * Read before the body, because the body of a refusal from an intermediary
- * is rarely JSON-RPC. Parsing it first turned a 401 into a SyntaxError,
- * classified `unknown`, and under `proceed` the step ran.
+ * Decided from the status before the body, because the body of a refusal from
+ * an intermediary is rarely JSON-RPC. Parsing it first turned a 401 into a
+ * SyntaxError, classified `unknown`, and under `proceed` the step ran. The body
+ * is read afterwards only to record a Guardian's JSON-RPC `error.code`, so the
+ * audit log can tell a Guardian's refusal from a proxy's; see
+ * `readRefusalErrorCode`. Nothing in it changes the decision.
+ *
+ * `statusText` is chosen by whoever answered, a proxy or a hostile endpoint
+ * included, and this message reaches the audit log. So only printable ASCII is
+ * kept, cut to `REFUSAL_STATUS_TEXT_LIMIT` characters.
  */
 export class GuardianHttpRefusalError extends Error {
   readonly status: number;
-  constructor(status: number, statusText: string) {
-    super(`guardianClient.post: endpoint refused the request with HTTP ${status}${statusText ? ` ${statusText}` : ""}`);
+  /** The JSON-RPC `error.code` the refusal's body carried, if it carried one. */
+  readonly jsonRpcErrorCode: number | undefined;
+  constructor(status: number, statusText: string, jsonRpcErrorCode?: number) {
+    const text = boundedStatusText(statusText);
+    const code = jsonRpcErrorCode === undefined ? "" : ` (JSON-RPC error ${jsonRpcErrorCode})`;
+    super(`guardianClient.post: endpoint refused the request with HTTP ${status}${text ? ` ${text}` : ""}${code}`);
     this.name = "GuardianHttpRefusalError";
     this.status = status;
+    this.jsonRpcErrorCode = jsonRpcErrorCode;
   }
+}
+
+/** Longest `statusText` a refusal message keeps. Standard reason phrases are
+ * all shorter than this. */
+export const REFUSAL_STATUS_TEXT_LIMIT = 64;
+
+/** Most bytes of a refusal's body read when looking for a JSON-RPC error. */
+export const REFUSAL_BODY_LIMIT_BYTES = 4096;
+
+/** Longest wait for those bytes. A refusal is never held up longer than this,
+ * whether or not the request has a negotiated timeout. */
+export const REFUSAL_BODY_WAIT_MS = 1000;
+
+/** `statusText` with everything but printable ASCII removed, cut to
+ * `REFUSAL_STATUS_TEXT_LIMIT` characters. */
+function boundedStatusText(statusText: string): string {
+  return statusText.replace(/[^\x20-\x7e]/g, "").trim().slice(0, REFUSAL_STATUS_TEXT_LIMIT).trim();
+}
+
+/**
+ * The JSON-RPC `error.code` in the first `REFUSAL_BODY_LIMIT_BYTES` of a
+ * refusal's body, or `undefined`.
+ *
+ * Never throws, and waits at most `REFUSAL_BODY_WAIT_MS`: the step is blocked
+ * whatever this finds, so a body that is slow, broken, oversized or not JSON
+ * only means there is no code to record. A body longer than the limit is cut,
+ * which leaves it unparseable, so it is ignored too. The rest of the stream is
+ * cancelled rather than left holding the connection.
+ */
+async function readRefusalErrorCode(res: Response): Promise<number | undefined> {
+  const reader = res.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), REFUSAL_BODY_WAIT_MS);
+  });
+  try {
+    while (size < REFUSAL_BODY_LIMIT_BYTES) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (next === "timeout" || next.done) break;
+      chunks.push(next.value);
+      size += next.value.byteLength;
+    }
+  } catch {
+    // A body that fails to arrive is a body with no code.
+  } finally {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  }
+  if (size === 0 || size > REFUSAL_BODY_LIMIT_BYTES) return undefined;
+
+  let parsed: unknown;
+  try {
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    parsed = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const error = (parsed as { error?: unknown }).error;
+  if (typeof error !== "object" || error === null) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "number" && Number.isSafeInteger(code) ? code : undefined;
 }
 
 /** An HTTP status that means the request was refused rather than not served:
@@ -285,10 +367,9 @@ export function createGuardianClient(url: string, clientOptions: GuardianClientO
         signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
       });
       if (isRefusalStatus(res.status)) {
-        // The body is not read, so release it rather than leave the
-        // connection holding it.
-        await res.body?.cancel().catch(() => {});
-        throw new GuardianHttpRefusalError(res.status, res.statusText);
+        // Refused already. The bounded read below only records a JSON-RPC
+        // error code for the audit log; it cannot change the outcome.
+        throw new GuardianHttpRefusalError(res.status, res.statusText, await readRefusalErrorCode(res));
       }
       // Inside the same try as the fetch, deliberately. The abort signal
       // bounds the body too, and a Guardian whose headers beat the timeout

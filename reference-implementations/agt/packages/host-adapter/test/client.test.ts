@@ -10,6 +10,9 @@ import { applyFailurePosture, classifyDeliveryFailure } from "../src/failure-pos
 import {
   createGuardianClient,
   GuardianHttpRefusalError,
+  REFUSAL_BODY_LIMIT_BYTES,
+  REFUSAL_BODY_WAIT_MS,
+  REFUSAL_STATUS_TEXT_LIMIT,
   GuardianResponseMismatchError,
   GuardianResultCorrelationError,
   GuardianInternalError,
@@ -804,6 +807,109 @@ describe("GuardianClient — an HTTP 4xx is a refusal (#32)", () => {
     } finally {
       mock.stop(true);
     }
+  });
+
+  // #814. The status still decides; the body only adds the Guardian's own
+  // error code, so the audit log can tell its refusal from a proxy's.
+  async function refusalFrom(fetchHandler: (req: Request) => Response): Promise<GuardianHttpRefusalError> {
+    const mock = Bun.serve({ port: 0, fetch: fetchHandler });
+    try {
+      const envelope = buildEnvelope("PreToolUse", preToolUsePayload("ls -la"), hookmap);
+      const thrown = await createGuardianClient(`http://localhost:${mock.port}/acs`)
+        .post(envelope)
+        .catch((e: unknown) => e);
+      expect(thrown).toBeInstanceOf(GuardianHttpRefusalError);
+      return thrown as GuardianHttpRefusalError;
+    } finally {
+      mock.stop(true);
+    }
+  }
+
+  it("keeps the JSON-RPC error code a 4xx body carries", async () => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: "1", error: { code: -32021, message: "policy denied" } });
+    const refusal = await refusalFrom(
+      () => new Response(body, { status: 403, headers: { "content-type": "application/json" } }),
+    );
+    expect(refusal.status).toBe(403);
+    expect(refusal.jsonRpcErrorCode).toBe(-32021);
+    expect(refusal.message).toContain("HTTP 403");
+    expect(refusal.message).toContain("(JSON-RPC error -32021)");
+  });
+
+  it("puts the code in the refused audit message", async () => {
+    const envelope = buildEnvelope("PreToolUse", preToolUsePayload("rm -rf /"), hookmap);
+    const body = JSON.stringify({ jsonrpc: "2.0", id: envelope.id, error: { code: -32021, message: "policy denied" } });
+    const mock = Bun.serve({
+      port: 0,
+      fetch: () => new Response(body, { status: 403, headers: { "content-type": "application/json" } }),
+    });
+    try {
+      const outcome = await createGuardianClient(`http://localhost:${mock.port}/acs`).requestDecision(envelope);
+      const classified = classifyDeliveryFailure(outcome.decisionArrived === false ? outcome.failure : undefined);
+      expect(classified.kind).toBe("refused");
+      expect(classified.message).toContain("-32021");
+    } finally {
+      mock.stop(true);
+    }
+  });
+
+  it("records no code for a body that is not JSON-RPC", async () => {
+    for (const body of ["Forbidden", "<html>denied</html>", "{}", '{"error":"denied"}', '{"error":{"code":"x"}}', "null"]) {
+      const refusal = await refusalFrom(() => new Response(body, { status: 401 }));
+      expect(refusal.jsonRpcErrorCode).toBeUndefined();
+      expect(refusal.message).not.toContain("JSON-RPC");
+    }
+  });
+
+  it("ignores a body longer than the read limit, and still refuses", async () => {
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "1",
+      error: { code: -32021, message: "x".repeat(REFUSAL_BODY_LIMIT_BYTES) },
+    });
+    const refusal = await refusalFrom(() => new Response(body, { status: 403 }));
+    expect(refusal.status).toBe(403);
+    expect(refusal.jsonRpcErrorCode).toBeUndefined();
+  });
+
+  it("does not wait for a body that never ends", async () => {
+    const started = performance.now();
+    const refusal = await refusalFrom((req) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0","error":{"code":-32021'));
+          req.signal.addEventListener(
+            "abort",
+            () => {
+              try {
+                controller.close();
+              } catch {
+                // Already closed by the abort itself.
+              }
+            },
+            { once: true },
+          );
+        },
+      });
+      return new Response(body, { status: 403 });
+    });
+    expect(refusal.jsonRpcErrorCode).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(REFUSAL_BODY_WAIT_MS + 2_000);
+  });
+
+  it("keeps only printable ASCII of the status text, cut to the limit", () => {
+    const hostile = "Forbidden\u0000\u001b[2J\r\n\u00e9\u202e" + "A".repeat(500);
+    const refusal = new GuardianHttpRefusalError(403, hostile);
+    const text = refusal.message.replace("guardianClient.post: endpoint refused the request with HTTP 403 ", "");
+    expect(text).toMatch(/^[\x20-\x7e]*$/);
+    expect(text.length).toBeLessThanOrEqual(REFUSAL_STATUS_TEXT_LIMIT);
+    expect(text.startsWith("Forbidden[2J")).toBe(true);
+  });
+
+  it("leaves out a status text that has nothing printable", () => {
+    expect(new GuardianHttpRefusalError(403, "\u0007\u0000").message).toBe(
+      "guardianClient.post: endpoint refused the request with HTTP 403",
+    );
   });
 });
 
